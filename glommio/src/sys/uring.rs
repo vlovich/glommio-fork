@@ -2109,8 +2109,13 @@ impl Reactor {
                     flush_rings!(lat_ring, poll_ring, main_ring)?;
                     consume_rings!(into &mut 0; lat_ring, poll_ring, main_ring);
                 }
-                self.notifier.wake_up();
             }
+            // The final sweep above may have aborted the park (`events != 0`)
+            // instead of actually sleeping; either way we are no longer
+            // asking to be woken, so clear the flag `prepare_to_sleep` set.
+            // Leaving it set after an abort costs a spurious eventfd write
+            // from the next remote `notify`.
+            self.notifier.wake_up();
         }
 
         if let Some(preempt) = preempt_timer() {

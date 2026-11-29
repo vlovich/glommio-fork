@@ -86,6 +86,30 @@ fn forced_wake_of_a_sleeping_owner_writes_the_eventfd() {
 }
 
 #[test]
+fn an_aborted_park_without_wake_up_causes_a_spurious_eventfd_write() {
+    // Models the pre-fix bug directly: prepare_to_sleep without a matching
+    // wake_up (an aborted park that skipped it) leaves should_notify set, so
+    // an unrelated, non-forced notify that arrives afterwards -- while the
+    // owner is simply running, not asleep -- still writes the eventfd.
+    let notifier = new_sleep_notifier().unwrap();
+    let waker = Waker::from(Arc::new(Count::default()));
+    notifier.prepare_to_sleep();
+    // (an aborted park: no wake_up() here, which is exactly the bug)
+    notifier.queue_waker(waker, false);
+    assert_eq!(notification_count(&notifier), 1, "spurious eventfd write");
+}
+
+#[test]
+fn wake_up_after_an_aborted_park_prevents_the_spurious_write() {
+    let notifier = new_sleep_notifier().unwrap();
+    let waker = Waker::from(Arc::new(Count::default()));
+    notifier.prepare_to_sleep();
+    notifier.wake_up(); // the fix: always called once the park is settled
+    notifier.queue_waker(waker, false);
+    assert_eq!(notification_count(&notifier), 0, "no eventfd write expected");
+}
+
+#[test]
 fn sleeping_owner_is_notified_for_a_non_forced_batch() {
     let notifier = new_sleep_notifier().unwrap();
     let count = Arc::new(Count::default());
