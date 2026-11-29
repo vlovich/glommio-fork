@@ -35,7 +35,7 @@ use crate::{
         self,
         blocking::{BlockingThreadOp, BlockingThreadPool},
         dma_buffer::{BufferStorage, DmaBuffer},
-        membarrier, DirectIo, EnqueuedSource, EnqueuedStatus, InnerSource, IoBuffer,
+        DirectIo, EnqueuedSource, EnqueuedStatus, InnerSource, IoBuffer,
         PollableStatus, SockAddrStorage, Source, SourceType, Statx, TimeSpec64,
     },
     GlommioError, IoRequirements, IoStats, ReactorErrorKind, RingIoStats, TaskQueueHandle,
@@ -2017,10 +2017,12 @@ impl Reactor {
     ///   This final remote-event check can also destroy abandoned tasks.
     ///   Ring borrows are released around the callback so their destructors
     ///   can submit I/O, then reacquired before further ring operations.
-    /// * `membarrier::heavy()` -- see
-    ///   <https://www.scylladb.com/2018/02/15/memory-barriers-seastar-linux/>
-    ///   for details. This translates to `sys_membarrier()` /
-    ///   `MEMBARRIER_CMD_PRIVATE_EXPEDITED`.
+    /// * Publishing the sleep flag is a read-modify-write (see
+    ///   `SleepNotifier::prepare_to_sleep`), which pairs with the one in every
+    ///   notifier's `notify` without a fence: either a remote event sees the
+    ///   flag and writes the eventfd, or it is visible to the final sweep.
+    ///   (This used to be an asymmetric `membarrier::heavy()`, which
+    ///   interrupts every running thread of the process on each park.)
     /// * May have new cancellations related to the link ring fd; flush them.
     /// * Woke up, so no need to notify us anymore.
     ///
@@ -2094,7 +2096,6 @@ impl Reactor {
                 assert!(flush_rings!(lat_ring)? > 0);
             }
             self.notifier.prepare_to_sleep();
-            membarrier::heavy();
             drop((poll_ring, main_ring, lat_ring));
             let events = process_remote_channels() + self.flush_syscall_thread();
             poll_ring = self.poll_ring.borrow_mut();

@@ -338,12 +338,36 @@ impl SleepNotifier {
         self.id
     }
 
+    /// One side of a store-load (Dekker) handshake with
+    /// [`Self::prepare_to_sleep`]: either this observes the sleep flag and
+    /// writes the eventfd, or the owner's final sweep observes everything the
+    /// caller published before calling this. `tests/loom_park_notify.rs`
+    /// models it: every access to `should_notify` is a read-modify-write
+    /// (`swap` here, in `prepare_to_sleep`, and in `wake_up`), which is sound
+    /// in the C11 model without a fence, unlike a plain store on either side
+    /// or a failed `compare_exchange` (a pure load that writes nothing, so it
+    /// gives no synchronizes-with edge at all).
+    ///
+    /// Every cross-thread publisher must make its state visible first and then
+    /// call this unconditionally, because this is the only place allowed to
+    /// skip the eventfd write. Audited publishers:
+    /// * foreign wakers: `queue_waker` sends on the waker channel and sets
+    ///   `foreign_pending`, then calls this; the owner's sweep is
+    ///   `process_foreign_wakes`.
+    /// * shared channels: `try_send` after a successful push, `recv` after a
+    ///   successful pop (room for a blocked sender), and every disconnect
+    ///   (`close`, sender/receiver drops) call this unconditionally; the sweep
+    ///   is `process_shared_channels`, which reads the buffer state. Paths that
+    ///   return early (push into a full or disconnected buffer, empty pop)
+    ///   published nothing.
+    /// * blocking pool: the worker sends the response, then calls this; the
+    ///   sweep is `flush_syscall_thread`.
+    /// * shared-channel connection: `connect` stores the half's executor id
+    ///   without notifying, but a waiting `Connector` re-arms a connection
+    ///   waker that every sweep wakes, so its executor does not park.
+    /// * timers are local to the owner and need no handshake.
     pub(crate) fn notify(&self, force: bool) {
-        if self
-            .should_notify
-            .compare_exchange(true, false, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
+        if self.should_notify.swap(false, Ordering::AcqRel) {
             write_eventfd(self.eventfd_fd());
         } else if force && !self.forced_awake.load(Ordering::Relaxed) {
             // Awake executors check this flag between tasks; an eventfd write
@@ -431,13 +455,19 @@ impl SleepNotifier {
 
     /// This will allow this `eventfd` to be notified. This should not happen
     /// for the placeholder (disconnected) case.
+    ///
+    /// The caller must sweep every remote source afterwards (see
+    /// [`Self::notify`]).
     pub(super) fn prepare_to_sleep(&self) {
         assert_ne!(self.id, usize::MAX);
-        self.should_notify.store(true, Ordering::Relaxed);
+        self.should_notify.swap(true, Ordering::AcqRel);
     }
 
+    /// A plain store here would race a concurrent `notify`'s `swap`
+    /// un-synchronized and can lose a wakeup (`tests/loom_park_notify.rs`
+    /// models it); this must be a read-modify-write like every other access.
     pub(super) fn wake_up(&self) {
-        self.should_notify.store(false, Ordering::Relaxed);
+        self.should_notify.swap(false, Ordering::AcqRel);
     }
 }
 
