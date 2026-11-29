@@ -280,7 +280,10 @@ impl fmt::Debug for OsError {
 pub(crate) struct SleepNotifier {
     id: usize,
     eventfd: std::fs::File,
-    should_notify: AtomicBool,
+    /// Touched by every `notify`, `prepare_to_sleep`, and `wake_up` call, from
+    /// whichever thread is running; padded onto its own cache line so those
+    /// don't contend with `foreign_pending`'s or `forced_awake`'s traffic.
+    should_notify: crossbeam::utils::CachePadded<AtomicBool>,
     /// Accepted notifications that have not yet had a draining pass.
     foreign_pending: AtomicBool,
     /// A latency-sensitive foreign wake arrived while the executor was awake.
@@ -320,7 +323,7 @@ impl SleepNotifier {
         Ok(Arc::new(Self {
             eventfd,
             id,
-            should_notify: AtomicBool::new(false),
+            should_notify: crossbeam::utils::CachePadded::new(AtomicBool::new(false)),
             foreign_pending: AtomicBool::new(false),
             forced_awake: crossbeam::utils::CachePadded::new(AtomicBool::new(false)),
             waker_sender,
