@@ -53,6 +53,9 @@ tracing               = "0.1"
 [build-dependencies]
 rustc_version = "0.4.1"
 
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
 [dev-dependencies]
 criterion = { version = "0.8.2", default-features = false, features = ["async", "cargo_bench_support"] }
 fastrand = "2.5"
@@ -76,7 +79,7 @@ tokio = { version = "1.49", default-features = false, features = [
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nightly)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nightly)', 'cfg(loom)'] }
 
 [[bench]]
 harness = false
