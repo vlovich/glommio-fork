@@ -1403,6 +1403,8 @@ pub(crate) struct Reactor {
     poll_ring: RefCell<PollRing>,
 
     latency_preemption_timeout_src: Cell<Option<Source>>,
+    /// When and for how long the pending latency preemption timer was armed.
+    latency_preemption_armed: Cell<Option<(std::time::Instant, Duration)>>,
     throughput_preemption_timeout_src: Cell<Option<Source>>,
 
     link_fd: RawFd,
@@ -1545,6 +1547,7 @@ impl Reactor {
             latency_ring: RefCell::new(latency_ring),
             poll_ring: RefCell::new(poll_ring),
             latency_preemption_timeout_src: Cell::new(None),
+            latency_preemption_armed: Cell::new(None),
             throughput_preemption_timeout_src: Cell::new(None),
             blocking_thread,
             link_fd,
@@ -2049,14 +2052,31 @@ impl Reactor {
 
         consume_rings!(into &mut woke; lat_ring, poll_ring, main_ring);
 
-        drop(self.latency_preemption_timeout_src.take());
+        // A busy executor reenters here after every short burst of work. Keep
+        // a still-pending preemption timer that leaves at least half of its
+        // slice instead of cancelling and re-arming it each time. Parking
+        // (no preempt timer) always removes it so it cannot wake us.
+        let keep_latency_timer = preempt_timer().is_some_and(|d| {
+            self.latency_preemption_armed
+                .get()
+                .is_some_and(|(armed, armed_for)| armed_for == d && armed.elapsed() < d / 2)
+                && Self::pending(&self.latency_preemption_timeout_src)
+        });
+        if !keep_latency_timer {
+            self.latency_preemption_armed.set(None);
+            drop(self.latency_preemption_timeout_src.take());
+        }
 
-        self.throughput_preemption_timeout_src.replace(Some(
-            main_ring.prepare_throughput_preemption_timer(
-                self.ring_depth() as u32,
-                self.eventfd_src.raw(),
-            ),
-        ));
+        // The throughput timer counts main-ring completions. A pending one is
+        // still valid: it only preempts sooner than one re-armed here would.
+        if !Self::pending(&self.throughput_preemption_timeout_src) {
+            self.throughput_preemption_timeout_src.replace(Some(
+                main_ring.prepare_throughput_preemption_timer(
+                    self.ring_depth() as u32,
+                    self.eventfd_src.raw(),
+                ),
+            ));
+        }
 
         flush_cancellations!(into &mut woke; lat_ring, poll_ring, main_ring);
         flush_rings!(lat_ring, poll_ring, main_ring)?;
@@ -2094,12 +2114,24 @@ impl Reactor {
         }
 
         if let Some(preempt) = preempt_timer() {
-            self.latency_preemption_timeout_src
-                .set(Some(lat_ring.prepare_latency_preemption_timer(preempt)));
+            if !keep_latency_timer {
+                self.latency_preemption_timeout_src
+                    .set(Some(lat_ring.prepare_latency_preemption_timer(preempt)));
+                self.latency_preemption_armed
+                    .set(Some((std::time::Instant::now(), preempt)));
+            }
             flush_rings!(lat_ring, main_ring)?;
         }
 
         Ok(should_sleep)
+    }
+
+    /// Whether this timer's completion is still outstanding.
+    fn pending(timer: &Cell<Option<Source>>) -> bool {
+        let source = timer.take();
+        let pending = source.as_ref().is_some_and(|source| source.result().is_none());
+        timer.set(source);
+        pending
     }
 
     pub(crate) fn flush_syscall_thread(&self) -> usize {
