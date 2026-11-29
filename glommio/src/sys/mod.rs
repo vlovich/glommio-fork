@@ -406,10 +406,9 @@ impl SleepNotifier {
     }
 
     pub(crate) fn process_foreign_wakes(&self) -> usize {
-        if !self.foreign_pending.load(Ordering::Acquire) {
+        if !self.foreign_pending.swap(false, Ordering::AcqRel) {
             return 0;
         }
-        self.foreign_pending.store(false, Ordering::Release);
         let mut processed = 0;
         while let Ok(waker) = self.foreign_wakes.try_recv() {
             processed += 1;
