@@ -751,3 +751,6 @@ pub(crate) fn shutdown(raw: RawFd, how: Shutdown) -> io::Result<()> {
 
 #[cfg(test)]
 mod foreign_wake_tests;
+
+#[cfg(test)]
+mod park_stress_tests;
