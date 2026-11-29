@@ -1372,9 +1372,8 @@ impl UringCommon for SleepableRing {
             },
             |mut src, res| {
                 record_stats(self, &mut src, &res);
-                if let SourceType::ForeignNotifier(_, installed, notifier) = &mut src.source_type {
+                if let SourceType::ForeignNotifier(_, installed, _) = &mut src.source_type {
                     *installed = false;
-                    notifier.notification_reaped();
                 }
                 res
             },
@@ -2322,7 +2321,7 @@ mod tests {
     }
 
     #[test]
-    fn forced_notification_after_reaping_eventfd_completion() {
+    fn forced_notification_preempts_awake_owner_after_reaping_eventfd_completion() {
         let notifier = sys::new_sleep_notifier().unwrap();
         let allocator = Rc::new(UringBufferAllocator::new(65536));
         let source_map = Rc::new(RefCell::new(SourceMap::default()));
@@ -2335,19 +2334,25 @@ mod tests {
             None,
         );
         assert!(ring.install_eventfd(&source));
+        // A sleeping owner is woken through the eventfd.
+        notifier.prepare_to_sleep();
         notifier.queue_waker(std::task::Waker::noop().clone(), true);
         ring.ring.submit_and_wait(1).unwrap();
         assert_eq!(ring.consume_one_event(), Some(false));
         assert_eq!(source.is_installed(), Some(false));
+        notifier.wake_up();
 
+        // An awake owner observes a forced wake without another eventfd write.
         notifier.queue_waker(std::task::Waker::noop().clone(), true);
+        assert!(notifier.forced_wake_pending());
         let mut readiness = libc::pollfd {
             fd: notifier.eventfd_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        assert_eq!(unsafe { libc::poll(&mut readiness, 1, 0) }, 1);
+        assert_eq!(unsafe { libc::poll(&mut readiness, 1, 0) }, 0);
         assert_eq!(notifier.process_foreign_wakes(), 2);
+        assert!(!notifier.forced_wake_pending());
     }
 
     #[test]

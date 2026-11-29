@@ -153,6 +153,7 @@ pub(crate) struct Reactor {
     /// Whether the latency ring has events waiting. Taken once at startup:
     /// `need_preempt` runs constantly and must not borrow the ring to ask.
     preempt_status: CompletionStatus,
+    notifier: Arc<SleepNotifier>,
 }
 
 impl Reactor {
@@ -163,7 +164,7 @@ impl Reactor {
         record_io_latencies: bool,
         blocking_thread: BlockingThreadPool,
     ) -> io::Result<Reactor> {
-        let sys = sys::Reactor::new(notifier, io_memory, ring_depth, blocking_thread)?;
+        let sys = sys::Reactor::new(notifier.clone(), io_memory, ring_depth, blocking_thread)?;
         let preempt_status = sys.preempt_status();
         Ok(Reactor {
             idle_workers: IdleWorkers::default(),
@@ -173,6 +174,7 @@ impl Reactor {
             io_scheduler: Rc::new(IoScheduler::new()),
             record_io_latencies,
             preempt_status,
+            notifier,
         })
     }
 
@@ -186,7 +188,7 @@ impl Reactor {
 
     #[inline(always)]
     pub(crate) fn need_preempt(&self) -> bool {
-        !self.preempt_status.is_empty()
+        !self.preempt_status.is_empty() || self.notifier.forced_wake_pending()
     }
 
     pub(crate) fn id(&self) -> usize {

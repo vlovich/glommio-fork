@@ -283,8 +283,9 @@ pub(crate) struct SleepNotifier {
     should_notify: AtomicBool,
     /// Accepted notifications that have not yet had a draining pass.
     foreign_pending: AtomicBool,
-    /// Whether a forced notification is waiting for its eventfd completion.
-    forced_notification_pending: AtomicBool,
+    /// A latency-sensitive foreign wake arrived while the executor was awake.
+    /// The owner polls this between tasks instead of reaping an eventfd write.
+    forced_awake: crossbeam::utils::CachePadded<AtomicBool>,
     foreign_wakes: crossbeam::channel::Receiver<Waker>,
     waker_sender: crossbeam::channel::Sender<Waker>,
     foreign_wakes_closed: AtomicBool,
@@ -321,7 +322,7 @@ impl SleepNotifier {
             id,
             should_notify: AtomicBool::new(false),
             foreign_pending: AtomicBool::new(false),
-            forced_notification_pending: AtomicBool::new(false),
+            forced_awake: crossbeam::utils::CachePadded::new(AtomicBool::new(false)),
             waker_sender,
             foreign_wakes,
             foreign_wakes_closed: AtomicBool::new(false),
@@ -333,12 +334,6 @@ impl SleepNotifier {
         self.eventfd.as_raw_fd()
     }
 
-    /// Allows another forced notification after an eventfd read is reaped.
-    pub(crate) fn notification_reaped(&self) {
-        self.forced_notification_pending
-            .store(false, Ordering::Release);
-    }
-
     pub(crate) fn id(&self) -> usize {
         self.id
     }
@@ -348,10 +343,23 @@ impl SleepNotifier {
             .should_notify
             .compare_exchange(true, false, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
-            || force
         {
             write_eventfd(self.eventfd_fd());
+        } else if force && !self.forced_awake.load(Ordering::Relaxed) {
+            // Awake executors check this flag between tasks; an eventfd write
+            // would cost a syscall here plus task work, a reschedule IPI and a
+            // latency-ring completion on the owner. A second forced notifier
+            // that sees the flag already set gets no preemption trigger of
+            // its own, but its waker is still in the queue and gets drained
+            // on the same pass the first notifier's flag causes: benign.
+            self.forced_awake.store(true, Ordering::Release);
         }
+    }
+
+    /// Whether a latency-sensitive foreign wake awaits draining.
+    #[inline(always)]
+    pub(crate) fn forced_wake_pending(&self) -> bool {
+        self.forced_awake.load(Ordering::Relaxed)
     }
 
     /// Queues a waker, and notifies the destination executor.
@@ -370,10 +378,6 @@ impl SleepNotifier {
         }
         let result = self.waker_sender.send(waker);
         self.foreign_pending.store(true, Ordering::Release);
-        let force_notify = force_notify
-            && !self
-                .forced_notification_pending
-                .swap(true, Ordering::AcqRel);
         drop(guard);
 
         if result.is_err() {
@@ -406,6 +410,12 @@ impl SleepNotifier {
     }
 
     pub(crate) fn process_foreign_wakes(&self) -> usize {
+        // Clear before draining: a later forced wake must preempt again. The
+        // read-modify-write pairs with `notify`'s `Release` store so this is
+        // never reordered before the drain loop below sees a stale state.
+        if self.forced_awake.load(Ordering::Relaxed) {
+            self.forced_awake.swap(false, Ordering::AcqRel);
+        }
         if !self.foreign_pending.swap(false, Ordering::AcqRel) {
             return 0;
         }

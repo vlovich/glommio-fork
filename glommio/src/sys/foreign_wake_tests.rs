@@ -30,50 +30,59 @@ fn notification_count(notifier: &SleepNotifier) -> u64 {
         events: libc::POLLIN,
         revents: 0,
     };
-    assert_eq!(unsafe { libc::poll(&mut readiness, 1, 0) }, 1);
+    if unsafe { libc::poll(&mut readiness, 1, 0) } == 0 {
+        return 0;
+    }
     let mut value = 0u64;
     assert_eq!(
         unsafe { libc::read(fd, (&mut value as *mut u64).cast(), 8) },
         8
     );
-    notifier.notification_reaped();
     value
 }
 
 #[test]
-fn forced_notifications_coalesce_until_the_next_reap() {
+fn forced_wakes_of_an_awake_owner_coalesce_into_one_preemption_flag() {
     let notifier = new_sleep_notifier().unwrap();
     let count = Arc::new(Count::default());
     let waker = Waker::from(count.clone());
     for _ in 0..32 {
         notifier.queue_waker(waker.clone(), true);
     }
+    assert!(notifier.forced_wake_pending());
+    assert_eq!(notification_count(&notifier), 0);
     assert_eq!(notifier.process_foreign_wakes(), 32);
     assert_eq!(count.0.load(Ordering::Relaxed), 32);
+    assert!(!notifier.forced_wake_pending());
     assert_eq!(notifier.process_foreign_wakes(), 0);
+    // A later forced wake must preempt again.
     notifier.queue_waker(waker, true);
-    assert_eq!(notification_count(&notifier), 1);
+    assert!(notifier.forced_wake_pending());
     assert_eq!(notifier.process_foreign_wakes(), 1);
 }
 
 #[test]
-fn forced_notification_after_a_reap_writes_the_eventfd() {
-    let notifier = new_sleep_notifier().unwrap();
-    let waker = Waker::from(Arc::new(Count::default()));
-    notifier.queue_waker(waker.clone(), true);
-    assert_eq!(notification_count(&notifier), 1);
-    notifier.queue_waker(waker, true);
-    assert_eq!(notification_count(&notifier), 1);
-}
-
-#[test]
-fn forced_notification_after_an_ordinary_wake_writes_the_eventfd() {
+fn forced_wake_after_an_ordinary_wake_requests_preemption() {
     let notifier = new_sleep_notifier().unwrap();
     let waker = Waker::from(Arc::new(Count::default()));
     notifier.queue_waker(waker.clone(), false);
+    assert!(!notifier.forced_wake_pending());
+    notifier.queue_waker(waker, true);
+    assert!(notifier.forced_wake_pending());
+    assert_eq!(notification_count(&notifier), 0);
+    assert_eq!(notifier.process_foreign_wakes(), 2);
+}
+
+#[test]
+fn forced_wake_of_a_sleeping_owner_writes_the_eventfd() {
+    let notifier = new_sleep_notifier().unwrap();
+    let waker = Waker::from(Arc::new(Count::default()));
+    notifier.prepare_to_sleep();
+    notifier.queue_waker(waker.clone(), true);
     notifier.queue_waker(waker, true);
     assert_eq!(notification_count(&notifier), 1);
     assert_eq!(notifier.process_foreign_wakes(), 2);
+    notifier.wake_up();
 }
 
 #[test]
