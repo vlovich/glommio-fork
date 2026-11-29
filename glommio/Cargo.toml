@@ -155,6 +155,10 @@ name    = "competing_io"
 harness = false
 name = "cross_wake_completion"
 
+[[bench]]
+harness = false
+name = "park_notify"
+
 [[example]]
 name = "pingpong_ladder"
 path = "examples/pingpong_ladder.rs"
