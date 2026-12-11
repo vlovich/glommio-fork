@@ -164,6 +164,57 @@ impl DmaBuffer {
     }
 }
 
+impl DmaBuffer {
+    /// Whether the bytes live in ordinary system memory (as a buffer from
+    /// [`allocate_dma_buffer_global`](crate::allocate_dma_buffer_global) does),
+    /// rather than in an executor's io_uring arena or behind a read result.
+    pub fn is_system_memory(&self) -> bool {
+        matches!(self.storage, BufferStorage::Sys(_))
+    }
+
+    /// Turns a buffer in system memory into immutable bytes that may be shared
+    /// and dropped on any thread. Any other buffer is handed back, since its
+    /// memory belongs to an executor.
+    pub fn into_system_bytes(self) -> Result<SystemBytes, DmaBuffer> {
+        match self.storage {
+            BufferStorage::Sys(alloc) => Ok(SystemBytes {
+                alloc,
+                trim: self.trim,
+                size: self.size,
+            }),
+            storage => Err(DmaBuffer {
+                storage,
+                trim: self.trim,
+                size: self.size,
+            }),
+        }
+    }
+}
+
+/// Immutable bytes in system memory, aligned like a [`DmaBuffer`], that may be
+/// shared across threads and dropped on any thread. See
+/// [`DmaBuffer::into_system_bytes`].
+#[derive(Debug)]
+pub struct SystemBytes {
+    alloc: SysAlloc,
+    trim: usize,
+    size: usize,
+}
+
+// SAFETY: the bytes are a plain heap allocation that nothing else aliases or
+// mutates once this value exists, and freeing it needs no executor state.
+unsafe impl Send for SystemBytes {}
+unsafe impl Sync for SystemBytes {}
+
+impl std::ops::Deref for SystemBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `trim + size` stays within the allocation (see DmaBuffer).
+        unsafe { std::slice::from_raw_parts(self.alloc.as_ptr().add(self.trim), self.size) }
+    }
+}
+
 impl AsRef<[u8]> for DmaBuffer {
     #[inline(always)]
     fn as_ref(&self) -> &[u8] {

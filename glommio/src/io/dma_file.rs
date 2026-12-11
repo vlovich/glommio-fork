@@ -467,6 +467,38 @@ impl DmaFile {
         Ok(ReadResult::from_sliced_buffer(source, 0, read_size))
     }
 
+    /// Reads `buf.len()` bytes at `pos` straight into `buf` and hands the buffer
+    /// back with the number of bytes read, which is less than the buffer's
+    /// length only at the end of the file.
+    ///
+    /// Unlike [`Self::read_at_aligned`], the bytes do not land in a buffer from
+    /// the executor's io_uring arena, so the caller picks where they live. A
+    /// buffer from [`allocate_dma_buffer_global`](crate::allocate_dma_buffer_global)
+    /// is ordinary system memory: it outlives the executor, may be kept as long
+    /// as wanted and dropped on any thread, at the cost of a plain read instead
+    /// of a registered-buffer one. A buffer from
+    /// [`allocate_dma_buffer`](crate::allocate_dma_buffer) is used as a fixed
+    /// buffer, as `read_at_aligned` would.
+    ///
+    /// `pos` and `buf.len()` must respect the `O_DIRECT` alignment of the file.
+    pub async fn read_at_aligned_into(
+        &self,
+        buf: DmaBuffer,
+        pos: u64,
+    ) -> Result<(DmaBuffer, usize)> {
+        let source = self.file.reactor.upgrade().unwrap().read_dma_into(
+            self.as_raw_fd(),
+            pos,
+            buf,
+            self.pollable,
+        );
+        let read_size = enhanced_try!(source.collect_rw().await, "Reading", self.file)?;
+        match source.extract_buffer() {
+            crate::sys::IoBuffer::DmaSink(buf) => Ok((buf, read_size)),
+            other => unreachable!("a read source holds a sink buffer, not {other:?}"),
+        }
+    }
+
     /// Reads into buffer in buf from a specific position in the file.
     ///
     /// It is not necessary to respect the `O_DIRECT` alignment of the file, and
@@ -1387,6 +1419,56 @@ pub(crate) mod test {
         assert_eq!(stats.all_rings().files_closed(), 2);
         assert_eq!(stats.all_rings().file_reads(), (2, 4096 + min_read_size));
         assert_eq!(stats.all_rings().file_writes(), (1, 4096));
+    });
+
+    dma_file_test!(file_read_into_a_provided_buffer, path, _k, {
+        let file = DmaFile::create(path.join("testfile"))
+            .await
+            .expect("failed to create file");
+        let mut buf = file.alloc_dma_buffer(8192);
+        buf.as_bytes_mut()[..4096].fill(7);
+        buf.as_bytes_mut()[4096..].fill(9);
+        file.write_at(buf, 0).await.expect("failed to write");
+        file.close().await.expect("failed to close file");
+        let file = DmaFile::open(path.join("testfile"))
+            .await
+            .expect("failed to open file");
+
+        // System memory: a plain read that does not touch the arena.
+        let global = crate::allocate_dma_buffer_global(8192);
+        assert!(global.uring_buffer_id().is_none());
+        let (global, read) = file
+            .read_at_aligned_into(global, 0)
+            .await
+            .expect("failed to read");
+        assert_eq!(read, 8192);
+        assert!(global.as_bytes()[..4096].iter().all(|b| *b == 7));
+        assert!(global.as_bytes()[4096..].iter().all(|b| *b == 9));
+        // The bytes outlive the executor's arena and move to another thread.
+        let bytes = global.into_system_bytes().expect("system memory");
+        std::thread::spawn(move || assert_eq!(bytes[8191], 9))
+            .join()
+            .unwrap();
+
+        // An arena buffer still works, and a short read reports its length.
+        let arena = file.alloc_dma_buffer(4096);
+        let (arena, read) = file
+            .read_at_aligned_into(arena, 4096)
+            .await
+            .expect("failed to read");
+        assert_eq!(read, 4096);
+        assert!(arena.as_bytes().iter().all(|b| *b == 9));
+        assert!(!arena.is_system_memory());
+        let arena = arena.into_system_bytes().expect_err("arena memory stays put");
+        assert!(arena.as_bytes().iter().all(|b| *b == 9));
+        let past = crate::allocate_dma_buffer_global(8192);
+        let (_, read) = file
+            .read_at_aligned_into(past, 4096)
+            .await
+            .expect("failed to read");
+        assert_eq!(read, 4096);
+
+        file.close().await.expect("failed to close file");
     });
 
     dma_file_test!(file_invalid_readonly_write, path, _k, {
