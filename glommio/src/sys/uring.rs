@@ -143,9 +143,22 @@ impl UringBufferAllocator {
                 };
                 Some(DmaBuffer::with_storage(size, BufferStorage::Uring(ub)))
             }
-            None => DmaBuffer::new(size),
+            None => {
+                ARENA_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                DmaBuffer::new(size)
+            }
         }
     }
+}
+
+/// Buffers that came from the system allocator because the arena had no room.
+static ARENA_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many buffers, in this process, fell back to the system allocator because
+/// an executor's io_uring arena was full (such a read is a plain read rather
+/// than a registered-buffer one).
+pub fn arena_exhausted_fallbacks() -> u64 {
+    ARENA_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Drop for UringBufferAllocator {
@@ -2494,6 +2507,7 @@ mod tests {
         if y.uring_buffer_id().is_some() {
             panic!("Expected non-uring buffer")
         }
+        assert!(arena_exhausted_fallbacks() >= 1);
 
         if y.uring_buffer_id().is_some() {
             unreachable!("Expected non-uring buffer")

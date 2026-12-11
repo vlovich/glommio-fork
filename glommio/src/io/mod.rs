@@ -173,7 +173,7 @@ pub use self::{
     read_result::ReadResult,
     stat::Stat,
 };
-pub use crate::sys::{DmaBuffer, SystemBytes};
+pub use crate::sys::{arena_exhausted_fallbacks, DmaBuffer, SystemBytes};
 
 #[cfg(test)]
 mod test {

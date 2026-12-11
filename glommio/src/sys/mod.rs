@@ -200,6 +200,7 @@ pub(crate) mod sysfs;
 mod uring;
 
 pub use self::dma_buffer::{DmaBuffer, SystemBytes};
+pub use self::uring::arena_exhausted_fallbacks;
 pub(crate) use self::{source::*, uring::*};
 use crate::error::{ExecutorErrorKind, GlommioError};
 use smallvec::SmallVec;
